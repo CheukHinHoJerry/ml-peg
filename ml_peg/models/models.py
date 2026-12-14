@@ -39,7 +39,17 @@ DeviceType = Literal["auto", "cpu", "cuda"]
 #: Keys read from a model's `dispersion_kwargs`. `label` is used to name
 #: dispersion-corrected models, the rest by `SumCalc.add_d3_calculator`.
 DISPERSION_KWARGS = frozenset(
-    {"device", "damping", "xc", "dtype", "cutoff", "label"},
+    {
+        "backend",
+        "device",
+        "damping",
+        "xc",
+        "dtype",
+        "cutoff",
+        "label",
+        "mesh_spacing",
+        "c6tol",
+    },
 )
 
 #: Calculators that each `class_name` forwards its `**kwargs` to, whose arguments
@@ -640,7 +650,7 @@ class SumCalc:
     """
     Base class that tracks whether a model already includes dispersion corrections.
 
-    ``add_d3_calculator`` only wraps calculators with an explicit TorchDFTD3
+    ``add_d3_calculator`` only wraps calculators with an explicit D3
     correction when ``trained_on_dispersion`` is ``False``; otherwise the original
     calculator is returned untouched.
     """
@@ -669,10 +679,44 @@ class SumCalc:
         from ase import units
         from ase.calculators.mixing import SumCalculator
         import torch
-        from torch_dftd.torch_dftd3_calculator import TorchDFTD3Calculator
 
         if not isinstance(calcs, list):
             calcs = [calcs]
+
+        backend = self.dispersion_kwargs.get("backend", "torch-dftd")
+        if backend == "fourierd3":
+            from ase.calculators.calculator import all_changes
+            from fourierd3 import FourierD3ASECalculator
+
+            kwargs = self.dispersion_kwargs
+            if kwargs.get("damping", "bj") != "bj" or "cutoff" in kwargs:
+                raise ValueError("fourierd3 is D3(BJ) only and has no cutoff")
+
+            class PeriodicFourierD3(FourierD3ASECalculator):
+                """FourierD3 rebuilt per structure, on a fully periodic copy."""
+
+                def calculate(self, atoms, properties=None, system_changes=all_changes):
+                    """Evaluate D3 with every direction periodic."""
+                    if atoms.cell.rank < 3:
+                        raise ValueError("fourierd3 needs a cell with non-zero volume")
+                    if {"numbers", "cell"} & set(system_changes):
+                        self._model = None
+                    periodic = atoms.copy()
+                    periodic.pbc = True
+                    super().calculate(periodic, properties, system_changes)
+                    self.atoms = atoms.copy()
+
+            d3_calc = PeriodicFourierD3(
+                device=kwargs.get("device", "cpu"),
+                xcfunc=kwargs.get("xc", "pbe").lower(),
+                dtype=getattr(torch, kwargs.get("dtype", "float32")),
+                mesh_spacing=kwargs.get("mesh_spacing", 0.8),
+                c6tol=kwargs.get("c6tol", 0.1),
+            )
+            return SumCalculator([*calcs, d3_calc])
+        if backend != "torch-dftd":
+            raise ValueError(f"Unknown D3 backend {backend!r}")
+        from torch_dftd.torch_dftd3_calculator import TorchDFTD3Calculator
 
         d3_calc = TorchDFTD3Calculator(
             device=self.dispersion_kwargs.get("device", "cpu"),
