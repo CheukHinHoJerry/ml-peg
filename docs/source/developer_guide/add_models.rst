@@ -195,8 +195,21 @@ The common fields are:
 ``dispersion_kwargs``
    Optional settings used by ``add_d3_calculator`` when a benchmark adds a
    separate dispersion correction, i.e. when ``trained_on_dispersion`` is
-   ``false``. The correction is always a ``TorchDFTD3Calculator``, and the
-   accepted keys are:
+   ``false``. The accepted keys are:
+
+   ``backend``
+      ``torch-dftd`` (default), a ``TorchDFTD3Calculator``, or ``fourierd3``,
+      which sums D3 in Fourier space with no real-space cutoff and a smooth
+      coordination number (`A fast summation method for the DFT-D3 dispersion
+      correction <https://doi.org/10.1021/acs.jctc.6c01843>`__). Install it with
+      ``uv sync --extra <model-extra> --group fourierd3``; it is a uv group
+      pinned to a git revision, so pip cannot install it. ``fourierd3`` is
+      D3(BJ) only, for ``xc`` ``pbe``, ``rpbe``, ``revpbe`` or ``r2scan``, and
+      needs a cell: structures without one raise, so such a model fails
+      molecular benchmarks without a cell. Cells that are not periodic in all
+      directions are treated as periodic for the correction only, so their
+      vacuum must be large enough that periodic images do not interact; a
+      warning is raised below 12 Å.
 
    ``xc``
       Functional whose published D3 damping parameters are used, e.g.
@@ -207,7 +220,12 @@ The common fields are:
       Damping function, defaulting to ``bj`` (Becke-Johnson).
 
    ``cutoff``, ``dtype``, ``device``
-      Passed straight to the dispersion calculator.
+      Passed straight to the dispersion calculator. ``fourierd3`` has no
+      ``cutoff``.
+
+   ``mesh_spacing``, ``c6tol``
+      ``fourierd3`` only (other backends raise): the particle-mesh spacing in Å
+      (default ``0.8``) and the allowed C6 error in % (default ``0.1``).
 
    ``label``
       Display only: the suffix appended to the model name in tables and plots,

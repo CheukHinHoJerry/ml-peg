@@ -39,7 +39,17 @@ DeviceType = Literal["auto", "cpu", "cuda"]
 #: Keys read from a model's `dispersion_kwargs`. `label` is used to name
 #: dispersion-corrected models, the rest by `SumCalc.add_d3_calculator`.
 DISPERSION_KWARGS = frozenset(
-    {"device", "damping", "xc", "dtype", "cutoff", "label"},
+    {
+        "backend",
+        "device",
+        "damping",
+        "xc",
+        "dtype",
+        "cutoff",
+        "label",
+        "mesh_spacing",
+        "c6tol",
+    },
 )
 
 #: Calculators that each `class_name` forwards its `**kwargs` to, whose arguments
@@ -640,7 +650,7 @@ class SumCalc:
     """
     Base class that tracks whether a model already includes dispersion corrections.
 
-    ``add_d3_calculator`` only wraps calculators with an explicit TorchDFTD3
+    ``add_d3_calculator`` only wraps calculators with an explicit D3
     correction when ``trained_on_dispersion`` is ``False``; otherwise the original
     calculator is returned untouched.
     """
@@ -669,10 +679,66 @@ class SumCalc:
         from ase import units
         from ase.calculators.mixing import SumCalculator
         import torch
-        from torch_dftd.torch_dftd3_calculator import TorchDFTD3Calculator
 
         if not isinstance(calcs, list):
             calcs = [calcs]
+
+        kwargs = self.dispersion_kwargs
+        backend = kwargs.get("backend", "torch-dftd")
+        if backend == "fourierd3":
+            from ase.calculators.calculator import all_changes
+            from fourierd3 import FourierD3ASECalculator
+            from torchpme.lib.kvectors import get_ns_mesh
+
+            if kwargs.get("damping", "bj") != "bj" or "cutoff" in kwargs:
+                raise ValueError("fourierd3 is D3(BJ) only and has no cutoff")
+
+            class PeriodicFourierD3(FourierD3ASECalculator):
+                """FourierD3 on a fully periodic copy, rebuilt on new species/mesh."""
+
+                implemented_properties = ["energy", "free_energy", "forces", "stress"]
+
+                def calculate(self, atoms, properties=None, system_changes=all_changes):
+                    """Evaluate D3 with every direction periodic."""
+                    cell = atoms.cell[:]
+                    if atoms.cell.volume < 1e-6:
+                        raise ValueError("fourierd3 needs a cell with non-zero volume")
+                    for axis in np.flatnonzero(~atoms.pbc):
+                        frac = atoms.cell.scaled_positions(atoms.positions)[:, axis]
+                        area = np.linalg.norm(np.cross(*np.delete(cell, axis, 0)))
+                        gap = (1 - np.ptp(frac)) * atoms.cell.volume / area
+                        if gap < 2 * self.r_cut:
+                            msg = "fourierd3: vacuum below 12 A lets images interact"
+                            warn(msg, stacklevel=2)
+                    to_bohr = self.angstrom_to_bohr
+                    mesh = get_ns_mesh(
+                        torch.tensor(cell, dtype=self.dtype) * to_bohr,
+                        self.mesh_spacing * to_bohr,
+                    )
+                    if self._model is not None and (
+                        "numbers" in system_changes
+                        or not torch.equal(mesh, self._model.ns_mesh.cpu())
+                    ):
+                        self._model = None
+                    periodic = atoms.copy()
+                    periodic.pbc = True
+                    super().calculate(periodic, properties, system_changes)
+                    self.results["free_energy"] = self.results["energy"]
+                    self.atoms = atoms.copy()
+
+            d3_calc = PeriodicFourierD3(
+                device=kwargs.get("device", "cpu"),
+                xcfunc=kwargs.get("xc", "pbe").lower(),
+                dtype=getattr(torch, kwargs.get("dtype", "float32")),
+                mesh_spacing=kwargs.get("mesh_spacing", 0.8),
+                c6tol=kwargs.get("c6tol", 0.1),
+            )
+            return SumCalculator([*calcs, d3_calc])
+        if backend != "torch-dftd":
+            raise ValueError(f"Unknown D3 backend {backend!r}")
+        if {"mesh_spacing", "c6tol"} & set(kwargs):
+            raise ValueError("mesh_spacing and c6tol need backend fourierd3")
+        from torch_dftd.torch_dftd3_calculator import TorchDFTD3Calculator
 
         d3_calc = TorchDFTD3Calculator(
             device=self.dispersion_kwargs.get("device", "cpu"),
