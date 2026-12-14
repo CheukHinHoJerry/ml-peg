@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ase import Atoms
 from ase.build import bulk, fcc111, molecule
 import numpy as np
 import pytest
@@ -9,7 +10,6 @@ import pytest
 from ml_peg.models.models import SumCalc
 
 pytest.importorskip("fourierd3")
-pytest.importorskip("torch_dftd")
 
 # FourierD3 sums D3 to convergence with a smooth CN, while torch-dftd stops at
 # 40 Bohr, which misses ~3 meV/atom of the C6 tail in bulk Cu. These tolerances are
@@ -52,6 +52,7 @@ def _triclinic():
 @pytest.mark.parametrize("build", [_cu, _triclinic])
 def test_matches_torch_dftd(build):
     """FourierD3 agrees with the default torch-dftd D3(BJ) on periodic cells."""
+    pytest.importorskip("torch_dftd")
     atoms = build()
     ref = _results(_d3(), atoms)
     new = _results(_d3(backend="fourierd3"), atoms)
@@ -75,12 +76,34 @@ def test_slab_uses_periodic_copy():
     np.testing.assert_allclose(new[1], ref[1], atol=1e-6)
 
 
-def test_rebuilt_for_new_structure():
-    """A reused calculator matches a fresh one after the species and cell change."""
+def test_small_vacuum_warns():
+    """A slab whose vacuum lets periodic images interact warns."""
+    with pytest.warns(UserWarning, match="vacuum"):
+        _results(_d3(backend="fourierd3"), fcc111("Cu", size=(2, 2, 3), vacuum=2.0))
+
+
+def test_free_energy():
+    """The correction reports free_energy, which Nose-Hoover MD needs."""
+    atoms = _cu()
+    atoms.calc = _d3(backend="fourierd3")
+    energy = atoms.get_potential_energy()
+    assert atoms.get_potential_energy(force_consistent=True) == energy
+
+
+def _strained_cu():
+    """Return the Cu cell strained by 2 %, which keeps its species and mesh."""
+    atoms = _cu()
+    atoms.set_cell(atoms.cell[:] * 1.02, scale_atoms=True)
+    return atoms
+
+
+@pytest.mark.parametrize("build", [_triclinic, _strained_cu])
+def test_reused_for_new_structure(build):
+    """A reused calculator matches a fresh one after the structure changes."""
     calc = _d3(backend="fourierd3")
     _results(calc, _cu())
-    reused = _results(calc, _triclinic())
-    fresh = _results(_d3(backend="fourierd3"), _triclinic())
+    reused = _results(calc, build())
+    fresh = _results(_d3(backend="fourierd3"), build())
     assert reused[0] == pytest.approx(fresh[0], abs=1e-6)
     np.testing.assert_allclose(reused[1], fresh[1], atol=1e-6)
 
@@ -91,15 +114,23 @@ def test_rebuilt_for_new_structure():
         {"backend": "fourierd3", "damping": "zero"},
         {"backend": "fourierd3", "cutoff": 20.0},
         {"backend": "dftd4"},
+        {"mesh_spacing": 0.5},
     ],
 )
 def test_invalid_settings(kwargs):
-    """Unsupported damping, a cutoff or an unknown backend raise."""
+    """Unsupported damping, a cutoff, an unknown backend or unused settings raise."""
     with pytest.raises(ValueError):
         _d3(**kwargs)
 
 
-def test_molecule_without_cell():
-    """A structure without a 3D cell raises."""
+@pytest.mark.parametrize(
+    "atoms",
+    [
+        molecule("H2O"),
+        Atoms("Cu", cell=[[3, 0, 0], [0, 3, 0], [3, 3, 0]], pbc=True),
+    ],
+)
+def test_no_cell_volume(atoms):
+    """A structure without a cell, or with a flat one, raises."""
     with pytest.raises(ValueError, match="non-zero volume"):
-        _results(_d3(backend="fourierd3"), molecule("H2O"))
+        _results(_d3(backend="fourierd3"), atoms)
